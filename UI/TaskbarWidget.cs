@@ -302,7 +302,7 @@ public sealed class TaskbarWidget : NativeWindow, IDisposable
                         using (var shine = new Pen(Color.FromArgb(200, 255, 255, 255), S(2.5f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                             g.DrawArc(shine, ring, -90 + 360f * _phase, 28);
                     using (var gb = new SolidBrush(low ? level : itemFg))
-                        g.DrawString(Glyphs.For(d.Kind), smallGlyphFont, gb, ring, center);
+                        DrawGlyphCentered(g, Glyphs.For(d.Kind), S(11), ring, gb);
                     continue;
                 }
 
@@ -389,6 +389,23 @@ public sealed class TaskbarWidget : NativeWindow, IDisposable
         _lastBounds = bounds;
         SetWindowPos(Handle, IntPtr.Zero /* HWND_TOP */, bounds.X, bounds.Y, bounds.Width, bounds.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         Present(bmp);
+    }
+
+    /// <summary>
+    /// Draws an icon-font glyph exactly in the middle of a box. Icon fonts carry extra space above and
+    /// below their glyphs, so "center the text" lands off-center; this centers on the glyph's real outline.
+    /// </summary>
+    static void DrawGlyphCentered(Graphics g, string glyph, float emSize, RectangleF box, Brush brush)
+    {
+        using var family = new FontFamily(Glyphs.IconFont);
+        using var path = new GraphicsPath();
+        path.AddString(glyph, family, (int)FontStyle.Regular, emSize, PointF.Empty, StringFormat.GenericTypographic);
+        var b = path.GetBounds();
+        if (b.Width <= 0 || b.Height <= 0) return;
+        using var move = new Matrix();
+        move.Translate(box.X + (box.Width - b.Width) / 2f - b.X, box.Y + (box.Height - b.Height) / 2f - b.Y);
+        path.Transform(move);
+        g.FillPath(brush, path);
     }
 
     static string PercentText(BatteryDevice d) => d.Percent is int p ? $"{p}%" : "–";
