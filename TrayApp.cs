@@ -291,7 +291,7 @@ public sealed class TrayApp : ApplicationContext
             {
                 var lastRise = p > prev.Percent ? now : p < prev.Percent ? DateTime.MinValue : prev.LastRise;
                 _rises[d.Id] = (p, lastRise);
-                if (p < 100 && now - lastRise < TimeSpan.FromMinutes(45)) d.Charging = true;
+                if (p < 100 && now - lastRise < TimeSpan.FromMinutes(20)) d.Charging = true;
             }
             else _rises[d.Id] = (p, DateTime.MinValue);
         }
@@ -898,6 +898,7 @@ public sealed class TrayApp : ApplicationContext
         _known.SaveIfNeeded(force: true);
         _airPods.Dispose();
         _controllers.Dispose();
+        _logitech.Dispose();
         _bluetooth.Dispose();
         _widget.Dispose();
         foreach (var w in _otherMonitorWidgets) w.Dispose();

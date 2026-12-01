@@ -4,20 +4,27 @@ using Microsoft.Win32.SafeHandles;
 namespace BatteryHub.Services;
 
 /// <summary>
-/// Logitech devices behind a USB receiver (Bolt, Unifying, Lightspeed) don't show their battery in Windows.
-/// Logitech's own apps talk HID++ 2.0 to them; this does the same: it finds the receiver's HID++ interface
-/// (vendor 046D, usage page FF00) and asks each paired device (index 1–6) for its name, type and battery.
-/// Runs in the background; results are cached between polls.
+/// Logitech devices over HID++ 2.0 — the protocol Logitech's own apps use:
+/// devices behind a USB receiver (Bolt, Unifying, Lightspeed; index 1–6) and Bluetooth LE devices (index 0xFF),
+/// which Windows only reports a percentage for. Each HID++ interface stays open with a read loop, so the device's
+/// own notifications ("charger unplugged", "battery changed") are handled the moment they arrive. A poll every
+/// minute (every 15 s while something charges) is the safety net.
 /// </summary>
-public sealed class LogitechHidppProvider
+public sealed class LogitechHidppProvider : IDisposable
 {
     const byte LongReport = 0x11;
     const byte SoftwareId = 0x0A; // our requests are tagged with this so we recognise our answers
     static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(60);
-    static readonly TimeSpan RequestTimeout = TimeSpan.FromMilliseconds(400);
+    static readonly TimeSpan PollWhileCharging = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan RequestTimeout = TimeSpan.FromMilliseconds(600);
+
+    /// <summary>Which battery feature a device uses, so its notifications can be read.</summary>
+    sealed record BatteryInfo(string Id, byte FeatureIndex, ushort Feature);
 
     readonly object _lock = new();
-    List<BatteryDevice> _devices = new();
+    readonly Dictionary<string, Session> _sessions = new();                 // by interface path
+    readonly Dictionary<(string Path, byte Index), BatteryInfo> _battery = new();
+    Dictionary<string, BatteryDevice> _devices = new();                    // by device id
     DateTime _lastPoll = DateTime.MinValue;
     bool _busy;
 
@@ -28,14 +35,17 @@ public sealed class LogitechHidppProvider
     {
         lock (_lock)
         {
-            if (!_busy && DateTime.Now - _lastPoll > PollEvery)
-            {
-                _busy = true;
-                _lastPoll = DateTime.Now;
-                Task.Run(Poll);
-            }
-            return _devices.Select(Clone).ToList();
+            var due = _devices.Values.Any(d => d.Charging) ? PollWhileCharging : PollEvery;
+            if (!_busy && DateTime.Now - _lastPoll > due) StartPoll();
+            return _devices.Values.Select(Clone).ToList();
         }
+    }
+
+    void StartPoll()
+    {
+        _busy = true;
+        _lastPoll = DateTime.Now;
+        Task.Run(Poll);
     }
 
     static BatteryDevice Clone(BatteryDevice d) => new()
@@ -46,54 +56,96 @@ public sealed class LogitechHidppProvider
 
     void Poll()
     {
-        var found = new List<BatteryDevice>();
+        var found = new Dictionary<string, BatteryDevice>();
         try
         {
-            foreach (var path in Hid.FindLogitechHidppInterfaces())
+            var paths = Hid.FindLogitechHidppInterfaces();
+            lock (_lock)
+                foreach (var gone in _sessions.Keys.Where(p => !paths.Contains(p) || _sessions[p].Broken).ToList())
+                {
+                    _sessions[gone].Dispose();
+                    _sessions.Remove(gone);
+                }
+
+            foreach (var path in paths)
             {
-                try { found.AddRange(ReadReceiver(path)); } catch { }
+                Session? session;
+                lock (_lock) _sessions.TryGetValue(path, out session);
+                if (session == null)
+                {
+                    session = Session.Open(path, OnNotification);
+                    if (session == null) continue;
+                    lock (_lock) _sessions[path] = session;
+                }
+
+                // Bluetooth LE: the device itself (0xFF), with its Bluetooth address in the path.
+                // USB: 0xFF = a device on a cable; 1..6 = devices paired to a receiver.
+                var ble = BleAddress.Match(path);
+                byte[] indexes = ble.Success ? new byte[] { 0xFF } : new byte[] { 0xFF, 1, 2, 3, 4, 5, 6 };
+                foreach (byte index in indexes)
+                {
+                    try
+                    {
+                        var device = ReadDevice(session, index, ble.Success ? ble.Groups[1].Value.ToUpperInvariant() : null);
+                        if (device != null) found.TryAdd(device.Id, device);
+                    }
+                    catch { }
+                }
             }
-            // Same device seen twice (e.g. two collections): keep one
-            found = found.GroupBy(d => d.Id).Select(g => g.First()).ToList();
         }
         catch { }
 
         bool changed;
         lock (_lock)
         {
-            changed = found.Count != _devices.Count ||
-                      found.Zip(_devices).Any(p => p.First.Id != p.Second.Id || p.First.Percent != p.Second.Percent);
+            changed = found.Count != _devices.Count || found.Values.Any(d =>
+                !_devices.TryGetValue(d.Id, out var old) || old.Percent != d.Percent || old.Charging != d.Charging);
             _devices = found;
             _busy = false;
         }
         if (changed) Updated?.Invoke();
     }
 
-    /// <summary>The devices behind one receiver (or one directly attached HID++ device).</summary>
-    static IEnumerable<BatteryDevice> ReadReceiver(string path)
+    /// <summary>
+    /// A message the device sent by itself. Battery events carry the same data as the status answer,
+    /// so the new level / charging state is applied right away. Anything else: look again soon.
+    /// </summary>
+    void OnNotification(Session session, byte index, byte featureIndex, byte[] p)
     {
-        using var handle = Hid.Open(path);
-        if (handle == null || handle.IsInvalid) yield break;
-        using var stream = new FileStream(handle, FileAccess.ReadWrite, 64, isAsync: true);
-        var io = new HidppChannel(stream);
-
-        // Bluetooth LE: the device itself (index 0xFF), with its Bluetooth address in the path.
-        // USB: 0xFF = a device on a cable; 1..6 = devices paired to a receiver.
-        var ble = BleAddress.Match(path);
-        byte[] indexes = ble.Success ? new byte[] { 0xFF } : new byte[] { 0xFF, 1, 2, 3, 4, 5, 6 };
-        foreach (byte index in indexes)
+        bool changed = false;
+        lock (_lock)
         {
-            BatteryDevice? device = null;
-            try { device = ReadDevice(io, index, ble.Success ? ble.Groups[1].Value.ToUpperInvariant() : null); } catch { }
-            if (device != null) yield return device;
+            if (_battery.TryGetValue((session.Path, index), out var info) && info.FeatureIndex == featureIndex &&
+                _devices.TryGetValue(info.Id, out var device))
+            {
+                var (percent, charging) = ParseBattery(info.Feature, p);
+                if (percent != null && (percent != device.Percent || charging != device.Charging))
+                {
+                    device.Percent = Math.Clamp(percent.Value, 0, 100);
+                    device.Charging = charging;
+                    device.LastUpdated = DateTime.Now;
+                    changed = true;
+                }
+            }
+            else if (!_busy) StartPoll(); // e.g. a device switched on or off: look again right away
         }
+        if (changed) Updated?.Invoke();
     }
+
+    /// <summary>Level and charging from a battery status answer or event.</summary>
+    static (int? Percent, bool Charging) ParseBattery(ushort feature, byte[] s) => feature switch
+    {
+        0x1004 => (s[0] > 0 ? s[0] : LevelToPercent(s[1]), s[2] is 1 or 2),            // UNIFIED_BATTERY
+        0x1000 => (s[0], s[2] is 1 or 2 or 4),                                          // BATTERY_STATUS
+        0x1001 => (VoltageToPercent((s[0] << 8) | s[1]), (s[2] & 0x80) != 0),           // BATTERY_VOLTAGE
+        _ => (null, false),
+    };
 
     static readonly System.Text.RegularExpressions.Regex BleAddress =
         new(@"vid&02046d_pid&[0-9a-f]{4}_rev&[0-9a-f]{4}_([0-9a-f]{12})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
     /// <param name="bleAddress">Set for a Bluetooth LE device: its result is attached to the Bluetooth entry.</param>
-    static BatteryDevice? ReadDevice(HidppChannel io, byte index, string? bleAddress)
+    BatteryDevice? ReadDevice(Session io, byte index, string? bleAddress)
     {
         // Ping (IRoot.getProtocolVersion): answers only if a HID++ 2.0 device is there and switched on.
         var ping = io.Request(index, 0x00, 1, new byte[] { 0, 0, 0x5A });
@@ -101,27 +153,17 @@ public sealed class LogitechHidppProvider
 
         int? percent = null;
         bool charging = false;
-
-        if (io.FeatureIndex(index, 0x1004) is byte unified) // UNIFIED_BATTERY
+        (byte Index, ushort Feature)? battery = null;
+        foreach (ushort feature in new ushort[] { 0x1004, 0x1000, 0x1001 })
         {
-            var s = io.Request(index, unified, 1); // get_status
-            if (s != null)
-            {
-                percent = s[0] > 0 ? s[0] : LevelToPercent(s[1]);
-                charging = s[2] is 1 or 2;
-            }
+            if (io.FeatureIndex(index, feature) is not byte fi) continue;
+            var s = io.Request(index, fi, (byte)(feature == 0x1004 ? 1 : 0)); // get_status / getBatteryLevelStatus / getBatteryVoltage
+            if (s == null) continue;
+            (percent, charging) = ParseBattery(feature, s);
+            battery = (fi, feature);
+            break;
         }
-        else if (io.FeatureIndex(index, 0x1000) is byte status) // BATTERY_STATUS
-        {
-            var s = io.Request(index, status, 0); // getBatteryLevelStatus
-            if (s != null) { percent = s[0]; charging = s[2] is 1 or 2 or 4; }
-        }
-        else if (io.FeatureIndex(index, 0x1001) is byte voltage) // BATTERY_VOLTAGE
-        {
-            var s = io.Request(index, voltage, 0);
-            if (s != null) { percent = VoltageToPercent((s[0] << 8) | s[1]); charging = (s[2] & 0x80) != 0; }
-        }
-        if (percent is null) return null;
+        if (percent is null || battery is null) return null;
 
         string name = "Logitech-apparaat";
         var kind = DeviceKind.Unknown;
@@ -150,10 +192,13 @@ public sealed class LogitechHidppProvider
                 };
         }
 
+        // Bluetooth LE: same id as the Windows Bluetooth entry, so it merges into it instead of a duplicate
+        string id = bleAddress != null ? "bt:" + bleAddress : $"logi:{name}:{index}";
+        lock (_lock) _battery[(io.Path, index)] = new BatteryInfo(id, battery.Value.Index, battery.Value.Feature);
+
         return new BatteryDevice
         {
-            // Bluetooth LE: same id as the Windows Bluetooth entry, so it merges into it instead of a duplicate
-            Id = bleAddress != null ? "bt:" + bleAddress : $"logi:{name}:{index}",
+            Id = id,
             Name = name,
             Kind = kind,
             Percent = Math.Clamp(percent.Value, 0, 100),
@@ -169,56 +214,124 @@ public sealed class LogitechHidppProvider
     /// <summary>Rough Li-ion curve: 4.2 V full, 3.5 V empty.</summary>
     static int VoltageToPercent(int millivolts) => Math.Clamp((int)Math.Round((millivolts - 3500) / 7.0), 0, 100);
 
-    /// <summary>One HID++ 2.0 conversation over a long-report (20 byte) interface.</summary>
-    sealed class HidppChannel
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            foreach (var s in _sessions.Values) s.Dispose();
+            _sessions.Clear();
+        }
+    }
+
+    /// <summary>
+    /// One open HID++ 2.0 interface. A background loop reads every report: answers go to the request that
+    /// waits for them, everything the device sends by itself goes to the notification handler.
+    /// </summary>
+    sealed class Session : IDisposable
     {
         readonly FileStream _stream;
+        readonly CancellationTokenSource _stop = new();
+        readonly Action<Session, byte, byte, byte[]> _notify;
         readonly Dictionary<(byte, ushort), byte?> _features = new();
+        readonly object _requestLock = new();
+        TaskCompletionSource<byte[]?>? _pending;
+        byte _pendingDevice, _pendingFeature, _pendingFunction;
 
-        public HidppChannel(FileStream stream) { _stream = stream; }
+        public string Path { get; }
+        public bool Broken { get; private set; }
+
+        Session(string path, FileStream stream, Action<Session, byte, byte, byte[]> notify)
+        {
+            Path = path;
+            _stream = stream;
+            _notify = notify;
+            _ = Task.Run(ReadLoopAsync);
+        }
+
+        public static Session? Open(string path, Action<Session, byte, byte, byte[]> notify)
+        {
+            var handle = Hid.Open(path);
+            if (handle == null || handle.IsInvalid) return null;
+            return new Session(path, new FileStream(handle, FileAccess.ReadWrite, 64, isAsync: true), notify);
+        }
+
+        async Task ReadLoopAsync()
+        {
+            var buffer = new byte[64];
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    int read = await _stream.ReadAsync(buffer.AsMemory(), _stop.Token);
+                    if (read < 7) continue;
+                    var msg = buffer.Take(read).ToArray();
+
+                    var pending = _pending;
+                    if (pending != null && msg[1] == _pendingDevice)
+                    {
+                        // HID++ 2.0 error: [11, dev, FF, featureIndex, fn|sw, code]; HID++ 1.0 error: [.., dev, 8F, ..]
+                        if ((msg[2] == 0xFF && msg[3] == _pendingFeature && msg[4] == _pendingFunction) || msg[2] == 0x8F)
+                        { pending.TrySetResult(null); continue; }
+                        if (msg[0] == LongReport && msg[2] == _pendingFeature && msg[3] == _pendingFunction)
+                        { pending.TrySetResult(msg.Skip(4).Take(16).ToArray()); continue; }
+                    }
+
+                    // Software id 0 = sent by the device itself (an event), not an answer to anyone
+                    if (msg[0] == LongReport && (msg[3] & 0x0F) == 0 && msg[2] != 0xFF)
+                        try { _notify(this, msg[1], msg[2], msg.Skip(4).Take(16).ToArray()); } catch { }
+                }
+            }
+            catch
+            {
+                Broken = true; // device gone (e.g. switched off): reopened on the next poll
+                _pending?.TrySetResult(null);
+            }
+        }
 
         /// <summary>IRoot.getFeature: the index of a feature on this device, or null.</summary>
         public byte? FeatureIndex(byte device, ushort feature)
         {
-            if (_features.TryGetValue((device, feature), out var cached)) return cached;
+            lock (_features)
+                if (_features.TryGetValue((device, feature), out var cached)) return cached;
             var r = Request(device, 0x00, 0, new[] { (byte)(feature >> 8), (byte)feature });
             byte? index = r != null && r[0] != 0 ? r[0] : null;
-            _features[(device, feature)] = index;
+            if (r != null) lock (_features) _features[(device, feature)] = index; // don't cache timeouts
             return index;
         }
 
         /// <summary>Sends a request and returns the 16 parameter bytes of the matching answer (null on error/timeout).</summary>
         public byte[]? Request(byte device, byte featureIndex, byte function, byte[]? parameters = null)
         {
-            var msg = new byte[20];
-            msg[0] = LongReport;
-            msg[1] = device;
-            msg[2] = featureIndex;
-            msg[3] = (byte)((function << 4) | SoftwareId);
-            if (parameters != null) Array.Copy(parameters, 0, msg, 4, Math.Min(16, parameters.Length));
-            _stream.Write(msg, 0, msg.Length);
-            _stream.Flush();
-
-            var deadline = DateTime.Now + RequestTimeout;
-            var buffer = new byte[64];
-            while (DateTime.Now < deadline)
+            if (Broken) return null;
+            lock (_requestLock) // one question at a time per interface
             {
-                using var cts = new CancellationTokenSource(deadline - DateTime.Now);
-                int read;
-                try { read = _stream.ReadAsync(buffer, 0, buffer.Length, cts.Token).GetAwaiter().GetResult(); }
-                catch (OperationCanceledException) { return null; }
-                if (read < 7) continue;
+                var msg = new byte[20];
+                msg[0] = LongReport;
+                msg[1] = device;
+                msg[2] = featureIndex;
+                msg[3] = (byte)((function << 4) | SoftwareId);
+                if (parameters != null) Array.Copy(parameters, 0, msg, 4, Math.Min(16, parameters.Length));
 
-                // HID++ 2.0 error: [11, dev, FF, featureIndex, fn|sw, code]
-                if (buffer[0] == LongReport && buffer[1] == device && buffer[2] == 0xFF && buffer[3] == featureIndex && buffer[4] == msg[3])
-                    return null;
-                // HID++ 1.0 error (receiver says: nothing there): [10/11, dev, 8F, ...]
-                if (buffer[1] == device && buffer[2] == 0x8F) return null;
-                if (buffer[0] == LongReport && buffer[1] == device && buffer[2] == featureIndex && buffer[3] == msg[3])
-                    return buffer.Skip(4).Take(16).ToArray();
-                // Otherwise: a notification or someone else's answer (e.g. Logi Options+); keep reading.
+                var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingDevice = device;
+                _pendingFeature = featureIndex;
+                _pendingFunction = msg[3];
+                _pending = tcs;
+                try
+                {
+                    _stream.Write(msg, 0, msg.Length);
+                    _stream.Flush();
+                    return tcs.Task.Wait(RequestTimeout) ? tcs.Task.Result : null;
+                }
+                catch { return null; }
+                finally { _pending = null; }
             }
-            return null;
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            try { _stream.Dispose(); } catch { }
         }
     }
 
