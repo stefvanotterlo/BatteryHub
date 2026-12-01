@@ -23,8 +23,9 @@ if ($Release) {
     # Version from the project file, e.g. 1.2.0 -> tag v1.2.0
     $version = ([xml](Get-Content (Join-Path $root 'BatteryHub.csproj'))).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
     $tag = "v$version"
-    gh release view $tag 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "Release $tag bestaat al. Verhoog eerst <Version> in BatteryHub.csproj." }
+    # (no "gh release view": its "not found" on stderr counts as an error in Windows PowerShell)
+    $existing = gh release list --limit 100 --json tagName --jq '.[].tagName'
+    if ($existing -contains $tag) { throw "Release $tag bestaat al. Verhoog eerst <Version> in BatteryHub.csproj." }
     gh release create $tag $exe --title "BatteryHub $version" --notes "BatteryHub $version. Download BatteryHub.exe en start hem om te installeren, of werk bij vanuit de app."
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
     "Released $tag"
