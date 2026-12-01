@@ -53,6 +53,8 @@ public sealed class LogitechHidppProvider
             {
                 try { found.AddRange(ReadReceiver(path)); } catch { }
             }
+            // Same device seen twice (e.g. two collections): keep one
+            found = found.GroupBy(d => d.Id).Select(g => g.First()).ToList();
         }
         catch { }
 
@@ -75,16 +77,23 @@ public sealed class LogitechHidppProvider
         using var stream = new FileStream(handle, FileAccess.ReadWrite, 64, isAsync: true);
         var io = new HidppChannel(stream);
 
-        // 0xFF = a device connected directly (USB cable); 1..6 = devices paired to a receiver.
-        foreach (byte index in new byte[] { 0xFF, 1, 2, 3, 4, 5, 6 })
+        // Bluetooth LE: the device itself (index 0xFF), with its Bluetooth address in the path.
+        // USB: 0xFF = a device on a cable; 1..6 = devices paired to a receiver.
+        var ble = BleAddress.Match(path);
+        byte[] indexes = ble.Success ? new byte[] { 0xFF } : new byte[] { 0xFF, 1, 2, 3, 4, 5, 6 };
+        foreach (byte index in indexes)
         {
             BatteryDevice? device = null;
-            try { device = ReadDevice(io, index, path); } catch { }
+            try { device = ReadDevice(io, index, ble.Success ? ble.Groups[1].Value.ToUpperInvariant() : null); } catch { }
             if (device != null) yield return device;
         }
     }
 
-    static BatteryDevice? ReadDevice(HidppChannel io, byte index, string path)
+    static readonly System.Text.RegularExpressions.Regex BleAddress =
+        new(@"vid&02046d_pid&[0-9a-f]{4}_rev&[0-9a-f]{4}_([0-9a-f]{12})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <param name="bleAddress">Set for a Bluetooth LE device: its result is attached to the Bluetooth entry.</param>
+    static BatteryDevice? ReadDevice(HidppChannel io, byte index, string? bleAddress)
     {
         // Ping (IRoot.getProtocolVersion): answers only if a HID++ 2.0 device is there and switched on.
         var ping = io.Request(index, 0x00, 1, new byte[] { 0, 0, 0x5A });
@@ -143,13 +152,14 @@ public sealed class LogitechHidppProvider
 
         return new BatteryDevice
         {
-            Id = $"logi:{name}:{index}",
+            // Bluetooth LE: same id as the Windows Bluetooth entry, so it merges into it instead of a duplicate
+            Id = bleAddress != null ? "bt:" + bleAddress : $"logi:{name}:{index}",
             Name = name,
             Kind = kind,
             Percent = Math.Clamp(percent.Value, 0, 100),
             Charging = charging,
             Connected = true,
-            Source = index == 0xFF ? "Logitech (USB)" : "Logitech-ontvanger",
+            Source = bleAddress != null ? "Bluetooth LE" : index == 0xFF ? "Logitech (USB)" : "Logitech-ontvanger",
         };
     }
 
@@ -266,7 +276,9 @@ public sealed class LogitechHidppProvider
                         Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6); // cbSize of SP_DEVICE_INTERFACE_DETAIL_DATA_W
                         if (!SetupDiGetDeviceInterfaceDetail(set, ref data, detail, size, out _, IntPtr.Zero)) continue;
                         string path = Marshal.PtrToStringUni(detail + 4) ?? "";
-                        if (!path.Contains("vid_046d", StringComparison.OrdinalIgnoreCase)) continue;
+                        // USB ("vid_046d") and Bluetooth LE ("vid&02046d") Logitech devices
+                        if (!path.Contains("vid_046d", StringComparison.OrdinalIgnoreCase) &&
+                            !path.Contains("vid&02046d", StringComparison.OrdinalIgnoreCase)) continue;
                         if (IsHidppLong(path)) result.Add(path);
                     }
                     finally { Marshal.FreeHGlobal(detail); }
@@ -283,8 +295,10 @@ public sealed class LogitechHidppProvider
             if (h.IsInvalid || !HidD_GetPreparsedData(h, out var pre)) return false;
             try
             {
+                // USB receivers: usage page FF00 / usage 0002. Bluetooth LE devices: FF43 / 0202.
                 return HidP_GetCaps(pre, out var caps) == 0x00110000 /* HIDP_STATUS_SUCCESS */ &&
-                       caps.UsagePage == 0xFF00 && caps.Usage == 0x0002 && caps.OutputReportByteLength >= 20;
+                       ((caps.UsagePage == 0xFF00 && caps.Usage == 0x0002) || (caps.UsagePage == 0xFF43 && caps.Usage == 0x0202)) &&
+                       caps.OutputReportByteLength >= 20;
             }
             finally { HidD_FreePreparsedData(pre); }
         }

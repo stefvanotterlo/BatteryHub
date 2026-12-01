@@ -18,6 +18,8 @@ public sealed class BatteryDevice
     public string Source { get; set; } = "";
     /// <summary>The values are the last known ones from memory (device disconnected or silent), not a live reading.</summary>
     public bool Stale { get; set; }
+    /// <summary>The source reports charging itself (AirPods, Logitech HID++, Sony, controllers, laptop).</summary>
+    public bool ChargingKnown { get; set; }
     /// <summary>Estimated time until empty (from the history), if known.</summary>
     public TimeSpan? Remaining { get; set; }
 }

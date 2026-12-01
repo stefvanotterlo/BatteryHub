@@ -170,7 +170,17 @@ public sealed class TrayApp : ApplicationContext
             }
 
             list.AddRange(_controllers.GetDevices());
-            list.AddRange(_logitech.GetDevices());
+            // Logitech HID++: devices behind a receiver are new entries; Bluetooth ones enrich the existing entry
+            // (Windows only gives their percentage; HID++ also says whether they are charging).
+            foreach (var logi in _logitech.GetDevices())
+            {
+                var existing = list.FirstOrDefault(d => d.Id == logi.Id);
+                if (existing == null) { list.Add(logi); continue; }
+                if (!existing.Connected) continue;
+                existing.Charging = logi.Charging;
+                existing.Percent = logi.Percent ?? existing.Percent;
+                existing.ChargingKnown = true;
+            }
             RefreshAudioToggleable();
 
             if (_settings.ShowLaptopBattery && Laptop() is { } laptop)
@@ -181,6 +191,8 @@ public sealed class TrayApp : ApplicationContext
             // Disconnected devices stay when we know their last state; others only with "Niet-verbonden apparaten tonen".
             if (!_settings.ShowDisconnected)
                 list = list.Where(d => d.Connected || d.Stale).ToList();
+
+            InferCharging(list);
 
             foreach (var d in list)
             {
@@ -257,6 +269,32 @@ public sealed class TrayApp : ApplicationContext
             });
         }
         _known.SaveIfNeeded();
+    }
+
+    // Last live level per device and when it last went up (for devices that don't report charging)
+    readonly Dictionary<string, (int Percent, DateTime LastRise)> _rises = new();
+
+    /// <summary>
+    /// Plain Bluetooth devices only report a percentage. When it goes up, the device is on the charger:
+    /// show it as charging until it stops rising for a while, reaches 100% or goes down again.
+    /// </summary>
+    void InferCharging(List<BatteryDevice> list)
+    {
+        var now = DateTime.Now;
+        foreach (var d in list)
+        {
+            if (!d.Connected || d.Stale || d.Percent is not int p) continue;
+            bool knows = d.ChargingKnown || d.Parts.Count > 0 || d.Kind is DeviceKind.Laptop or DeviceKind.Gamepad || d.Source is "Sony" or "Bose";
+            if (knows) { _rises.Remove(d.Id); continue; }
+
+            if (_rises.TryGetValue(d.Id, out var prev))
+            {
+                var lastRise = p > prev.Percent ? now : p < prev.Percent ? DateTime.MinValue : prev.LastRise;
+                _rises[d.Id] = (p, lastRise);
+                if (p < 100 && now - lastRise < TimeSpan.FromMinutes(45)) d.Charging = true;
+            }
+            else _rises[d.Id] = (p, DateTime.MinValue);
+        }
     }
 
     static void ApplyVendor(BatteryDevice d, VendorReading v)

@@ -59,7 +59,7 @@ public static class Diagnostics
         logi.GetDevices(); // starts the poll
         await Task.WhenAny(logiDone.Task, Task.Delay(8000));
         var logiDevices = logi.GetDevices();
-        sb.AppendLine(logiDevices.Count == 0 ? "geen apparaten gevonden" : string.Join("\n", logiDevices.Select(d => $"{d.Name} | {d.Kind} | {d.Percent}% | {d.Source}")));
+        sb.AppendLine(logiDevices.Count == 0 ? "geen apparaten gevonden" : string.Join("\n", logiDevices.Select(d => $"{d.Name} | {d.Kind} | {d.Percent}% | laadt={d.Charging} | {d.Source} | {d.Id}")));
 
         sb.AppendLine();
         sb.AppendLine("== Game controllers ==");
