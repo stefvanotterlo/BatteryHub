@@ -18,6 +18,10 @@ public sealed class DesktopWidget : NativeWindow, IDisposable
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetDpiForSystem();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string? cls, string? name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string? cls, string? name);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION blend, int flags);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
@@ -33,7 +37,7 @@ public sealed class DesktopWidget : NativeWindow, IDisposable
     [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
     [StructLayout(LayoutKind.Sequential)] struct WINDOWPOS { public IntPtr hwnd, hwndInsertAfter; public int x, y, cx, cy; public uint flags; }
 
-    const int WS_POPUP = unchecked((int)0x80000000);
+    const int WS_CHILD = 0x40000000, WS_CLIPSIBLINGS = 0x04000000;
     const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
     const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_NOZORDER = 0x4;
     const int WM_MOUSEACTIVATE = 0x21, WM_WINDOWPOSCHANGING = 0x46, WM_LBUTTONDOWN = 0x201, WM_LBUTTONDBLCLK = 0x203,
@@ -70,17 +74,36 @@ public sealed class DesktopWidget : NativeWindow, IDisposable
             if (Handle != IntPtr.Zero) ShowWindow(Handle, 0);
             return;
         }
-        if (Handle == IntPtr.Zero)
+        // Live inside the desktop itself (the layer with the desktop icons), so it stays visible with
+        // Win+D / "show desktop" and is never on top of your windows. Re-attach when Explorer restarts.
+        var desktop = FindDesktopLayer();
+        if (desktop == IntPtr.Zero) return;
+        if (Handle == IntPtr.Zero || !IsWindow(Handle) || desktop != _desktop)
         {
+            if (Handle != IntPtr.Zero) DestroyHandle();
+            _desktop = desktop;
             CreateHandle(new CreateParams
             {
                 Caption = "BatteryHub.DesktopWidget",
-                Style = WS_POPUP,
-                ExStyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                Parent = desktop,
+                Style = WS_CHILD | WS_CLIPSIBLINGS,
+                ExStyle = WS_EX_LAYERED | WS_EX_NOACTIVATE,
                 ClassStyle = 0x8, // CS_DBLCLKS
             });
         }
         Render();
+    }
+
+    IntPtr _desktop;
+
+    /// <summary>The window that holds the desktop icons (SHELLDLL_DefView), under Progman or a WorkerW.</summary>
+    static IntPtr FindDesktopLayer()
+    {
+        var view = FindWindowEx(FindWindow("Progman", null), IntPtr.Zero, "SHELLDLL_DefView", null);
+        for (IntPtr w = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "WorkerW", null); view == IntPtr.Zero && w != IntPtr.Zero;
+             w = FindWindowEx(IntPtr.Zero, w, "WorkerW", null))
+            view = FindWindowEx(w, IntPtr.Zero, "SHELLDLL_DefView", null);
+        return view;
     }
 
     void Render()
@@ -155,7 +178,10 @@ public sealed class DesktopWidget : NativeWindow, IDisposable
         if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(new Rectangle(loc, new Size(width, height)))))
             loc = new Point(wa.Right - width - S(24), wa.Top + S(24));
 
-        SetWindowPos(Handle, HWND_BOTTOM, loc.X, loc.Y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // Child window: position in the desktop layer's coordinates, on top of the icons
+        var client = new POINT { X = loc.X, Y = loc.Y };
+        ScreenToClient(_desktop, ref client);
+        SetWindowPos(Handle, IntPtr.Zero /* HWND_TOP */, client.X, client.Y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         Present(bmp);
     }
 
@@ -186,13 +212,6 @@ public sealed class DesktopWidget : NativeWindow, IDisposable
             case WM_MOUSEACTIVATE:
                 m.Result = (IntPtr)3; // never take focus
                 return;
-            case WM_WINDOWPOSCHANGING:
-                // Always stay at the bottom, like a desktop gadget
-                var pos = Marshal.PtrToStructure<WINDOWPOS>(m.LParam);
-                pos.hwndInsertAfter = HWND_BOTTOM;
-                pos.flags &= ~SWP_NOZORDER;
-                Marshal.StructureToPtr(pos, m.LParam, false);
-                break;
             case WM_LBUTTONDOWN:
                 // Let Windows move it like a title bar
                 ReleaseCapture();
